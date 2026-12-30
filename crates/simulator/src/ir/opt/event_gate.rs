@@ -5,67 +5,48 @@
 //! fire, and that fire left every FF as it found it, the fire is a no-op and
 //! can be skipped.  Every fire follows a settle, so the comb values inside a
 //! subtree are functions of the subtree's external inputs and of the FFs its
-//! comb reads, and a gate over a subtree compares only those: the comb
+//! comb reads, and a gate over a subtree watches only those: the comb
 //! boundary (reads of the subtree's comb statements that nothing inside
 //! produces), the FF reads not written by the gated statements themselves,
 //! and the gated statements' own reads that no comb statement of the subtree
-//! produces.  The other half is the write log: the entries a fire pushed are
-//! compared against the values they would commit, so a fire whose entries all
-//! repeat them wrote nothing new; direct comb writes, which the log does not
-//! record, are shadowed and compared instead.
+//! produces.  What the statements write themselves is watched where they or
+//! the subtree read it back, or another writes it too.  Nothing is compared:
+//! a gate is a reader like a dataflow cell, whose bit a writer sets when it
+//! changes a value.
 //!
 //! Reads and writes are byte ranges taken from the expressions themselves
 //! (a variable's full width, an array's whole extent), so storage the
 //! variable tables do not describe (split fields, temps) is covered too.
 
 use super::owners::{OwnerInputs, Tour, has_side_effects};
-use crate::ir::ProtoExpression;
-use crate::ir::statement::ProtoStatement;
+use crate::ir::sir;
 use crate::ir::variable::{VarOffset, native_bytes};
-use crate::ir::write_log::WriteLogBuffer;
+use crate::switches::{Diag, Off};
 use crate::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// One gated range `[lo, hi)` of an event's top-level statements.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct EventGate {
     pub lo: usize,
     pub hi: usize,
-    /// Comb-buffer offset of this gate's state (`GATE_STATE_HEADER_BYTES`,
-    /// then the shadows of `compare` and `out_comb`).  Zero until allocated.
-    pub state_off: u32,
-    /// `(is_ff, start, end)` byte ranges compared against the shadow.
+    /// Its number among the module's gates.
+    pub id: u32,
+    /// `(is_ff, start, end)` byte ranges it reads and does not write.
     pub compare: Vec<(bool, u32, u32)>,
-    /// Comb byte ranges the gated statements write directly, which no log
-    /// entry records: a run that leaves them all unchanged wrote nothing
-    /// new there.
+    /// Comb byte ranges the gated statements write directly and something
+    /// reads.
     pub out_comb: Vec<(u32, u32)>,
+    /// FF bytes the gated statements write.
+    pub out_ff: Vec<(u32, u32)>,
+    /// Those of them the statements or the subtree's comb read.
+    pub fed: Vec<(u32, u32)>,
     /// Subtree path (diagnostics).
     pub cone: String,
 }
 
-/// Bytes ahead of a gate's shadows, named by both the Rust runtime
-/// (`RtEventGate`) and the C the AOT-C emitter writes: the two take turns on
-/// one gate's state, so they must read one layout.
-pub const GATE_STATE_HEADER_BYTES: usize = 16;
-/// The last fire's reads matched the fire before it, its entries all
-/// repeated the current values and it changed no direct comb write.
-pub(crate) const GATE_IDLE: usize = 0;
-/// The shadows hold the last fire's reads.  A read stored after the settle
-/// (by a statement or event ahead of the gate in the same instant) is not
-/// what the subtree was evaluated with, so a skip needs two fires in a row
-/// to match.
-pub(crate) const GATE_HELD: usize = 1;
-/// The gate is off: its range runs unchecked until the period below passes.
-pub(crate) const GATE_OFF: usize = 2;
-/// Check mode: a skipped fire, run anyway, wrote something.
-pub(crate) const GATE_WRONG_SKIP: usize = 3;
-/// The dirty streak while on, the fires since turning off while off.
-pub(crate) const GATE_COUNT: usize = 4;
-/// The off period, doubled each time the gate turns off again.
-pub(crate) const GATE_PERIOD: usize = 8;
-/// Rough check cost, in nanoseconds: each span is a compare call and a
-/// branch, each byte a slice of memory bandwidth.
+/// Rough cost of what a gate reads, in nanoseconds: its writers mark it, and
+/// the more it reads the less often it rests.
 const SPAN_NS: usize = 16;
 const BYTES_PER_NS: usize = 8;
 /// What a skipped nested statement saves.
@@ -81,11 +62,9 @@ fn check_cost<'a>(spans: impl Iterator<Item = (&'a u32, &'a u32)>) -> usize {
 }
 
 impl EventGate {
-    /// `compare` joined across gaps into the spans the emitter checks and
-    /// shadows: the joining that makes a check cheapest, the bytes between
-    /// two ranges costing bandwidth and a span apart costing a call.  No join
-    /// grows a span past the watch cap, past which the emitter ungates the
-    /// whole range.
+    /// `compare` joined across gaps into the fewest spans worth their bytes:
+    /// the joining of the lowest cost.  No join grows a span past the watch
+    /// cap.
     pub fn compare_spans(&self) -> Vec<Span> {
         let mut best: Option<(usize, Vec<Span>)> = None;
         let mut gap: u32 = 8;
@@ -114,50 +93,91 @@ impl EventGate {
         }
     }
 
-    /// Nanoseconds one check of this gate costs, direct comb writes
-    /// included (compared after every run).
+    /// The cost of all this gate reads, its own direct comb writes included.
     pub fn cost(&self) -> usize {
         check_cost(self.compare_spans().iter().map(|(_, a, b)| (a, b)))
             + check_cost(self.out_comb.iter().map(|(a, b)| (a, b)))
     }
+}
 
-    /// Bytes of shadow the gate's state holds after its header.
-    pub fn shadow_bytes(&self) -> usize {
-        self.compare_spans()
-            .iter()
-            .map(|&(_, a, b)| (b - a) as usize)
-            .sum::<usize>()
-            + self
-                .out_comb
-                .iter()
-                .map(|&(a, b)| (b - a) as usize)
-                .sum::<usize>()
+/// Where the statements of a module write FFs.
+pub struct FfWriters {
+    planes: usize,
+    /// `(start, end, list, statement)`, sorted by the first once `sorted`.
+    at: Vec<(u32, u32, usize, usize)>,
+    /// Running maximum of `end`.
+    reach: Vec<u32>,
+}
+
+impl FfWriters {
+    pub fn new(planes: usize) -> Self {
+        FfWriters {
+            planes,
+            at: Vec::new(),
+            reach: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, list: usize, stmts: &[sir::Statement]) {
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        for (i, s) in stmts.iter().enumerate() {
+            reads.clear();
+            writes.clear();
+            stmt_ranges(s, self.planes, &mut reads, &mut writes);
+            let ff = writes.iter().filter(|w| w.0);
+            self.at.extend(ff.map(|&(_, a, b)| {
+                let (a, b) = narrow((a, b));
+                (a, b, list, i)
+            }));
+        }
+    }
+
+    pub fn sorted(mut self) -> Self {
+        self.at.sort_unstable();
+        let ends = self.at.iter().scan(0, |m, w| {
+            *m = w.1.max(*m);
+            Some(*m)
+        });
+        self.reach = ends.collect();
+        self
+    }
+
+    /// What `gate`, of the statements in `list`, writes and others write too:
+    /// the statements it covers do not repeat what is there after one did.
+    pub fn others(&self, list: usize, gate: &EventGate) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for &(a, b) in &gate.out_ff {
+            let end = self.at.partition_point(|w| w.0 < b);
+            for k in (0..end).rev() {
+                if self.reach[k] <= a {
+                    break;
+                }
+                let (s, e, l, i) = self.at[k];
+                let own = l == list && (gate.lo..gate.hi).contains(&i);
+                if e > a && !own {
+                    out.push((s.max(a), e.min(b)));
+                }
+            }
+        }
+        out
     }
 }
+
 /// Nested statements a range must hold to be worth a compare.
 const MIN_MASS: usize = 64;
 
 pub fn diag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_EVENT_GATE_DIAG").as_deref() == Ok("1"))
+    Diag::EventGate.on()
 }
 
-/// `VERYL_EVENT_GATE=0` opts out, for A/B and bisection.
+/// `VERYL_SIM_OFF=event-gate` opts out, for A/B and bisection.
 pub(crate) fn enabled() -> bool {
-    std::env::var("VERYL_EVENT_GATE").as_deref() != Ok("0")
-}
-
-/// `VERYL_EVENT_GATE_CHECK=1`: a gate that would skip runs its range anyway,
-/// and a run that wrote something (a wrong skip) fails the step.  Emit-time,
-/// so it changes the generated C.
-pub(crate) fn check() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VERYL_EVENT_GATE_CHECK").as_deref() == Ok("1"))
+    !Off::EventGate.on()
 }
 
 /// `(is_ff, start, end)`: a byte range in one value buffer.
 pub(crate) type Range = (bool, usize, usize);
-/// The emitter's form of a range: `(is_ff, start, end)` in `u32`.
+/// The gates' form of a range: `(is_ff, start, end)` in `u32`.
 type Span = (bool, u32, u32);
 /// Sorted, merged `(start, end)` byte ranges of one buffer.
 type Spans = Vec<(usize, usize)>;
@@ -167,54 +187,59 @@ fn range_of(off: VarOffset, bytes: usize) -> Option<Range> {
     (raw >= 0).then(|| (off.is_ff(), raw as usize, raw as usize + bytes.max(1)))
 }
 
-fn expr_reads(e: &ProtoExpression, out: &mut Vec<Range>) {
+fn expr_reads(e: &sir::Expression, planes: usize, out: &mut Vec<Range>) {
     match e {
-        ProtoExpression::Variable {
+        sir::Expression::Variable {
             var_offset,
             dynamic_select,
             var_full_width,
             ..
         } => {
-            out.extend(range_of(*var_offset, native_bytes(*var_full_width)));
+            out.extend(range_of(
+                *var_offset,
+                native_bytes(*var_full_width) * planes,
+            ));
             if let Some(d) = dynamic_select {
-                expr_reads(&d.index_expr, out);
+                expr_reads(&d.index_expr, planes, out);
             }
         }
-        ProtoExpression::Value { .. } => {}
-        ProtoExpression::Unary { x, .. } | ProtoExpression::Resize { x, .. } => expr_reads(x, out),
-        ProtoExpression::StringBytes {
+        sir::Expression::Value { .. } => {}
+        sir::Expression::Unary { x, .. } | sir::Expression::Resize { x, .. } => {
+            expr_reads(x, planes, out)
+        }
+        sir::Expression::StringBytes {
             x, dynamic_select, ..
         } => {
-            expr_reads(x, out);
+            expr_reads(x, planes, out);
             if let Some(d) = dynamic_select {
-                expr_reads(&d.index_expr, out);
+                expr_reads(&d.index_expr, planes, out);
             }
         }
-        ProtoExpression::String { op, .. } => {
+        sir::Expression::String { op, .. } => {
             for x in op.children() {
-                expr_reads(x, out);
+                expr_reads(x, planes, out);
             }
         }
-        ProtoExpression::Binary { x, y, .. } => {
-            expr_reads(x, out);
-            expr_reads(y, out);
+        sir::Expression::Binary { x, y, .. } => {
+            expr_reads(x, planes, out);
+            expr_reads(y, planes, out);
         }
-        ProtoExpression::Concatenation { elements, .. } => {
+        sir::Expression::Concatenation { elements, .. } => {
             for (x, _, _) in elements {
-                expr_reads(x, out);
+                expr_reads(x, planes, out);
             }
         }
-        ProtoExpression::Ternary {
+        sir::Expression::Ternary {
             cond,
             true_expr,
             false_expr,
             ..
         } => {
-            expr_reads(cond, out);
-            expr_reads(true_expr, out);
-            expr_reads(false_expr, out);
+            expr_reads(cond, planes, out);
+            expr_reads(true_expr, planes, out);
+            expr_reads(false_expr, planes, out);
         }
-        ProtoExpression::DynamicVariable {
+        sir::Expression::DynamicVariable {
             base_offset,
             stride,
             element_native_bytes,
@@ -223,29 +248,34 @@ fn expr_reads(e: &ProtoExpression, out: &mut Vec<Range>) {
             dynamic_select,
             ..
         } => {
-            expr_reads(index_expr, out);
+            expr_reads(index_expr, planes, out);
             if let Some(d) = dynamic_select {
-                expr_reads(&d.index_expr, out);
+                expr_reads(&d.index_expr, planes, out);
             }
-            let span =
-                stride.unsigned_abs() * num_elements.saturating_sub(1) + element_native_bytes;
+            let span = stride.unsigned_abs() * num_elements.saturating_sub(1)
+                + element_native_bytes * planes;
             out.extend(range_of(*base_offset, span));
         }
-        ProtoExpression::HierVariable(_) => {}
+        sir::Expression::HierVariable(_) => {}
     }
 }
 
 /// Every byte range a statement may read (`reads`) or write (`writes`).
 /// A dual-slot FF write names both slots, so a read of the current one
-/// counts as the writer's own.
-pub(crate) fn stmt_ranges(s: &ProtoStatement, reads: &mut Vec<Range>, writes: &mut Vec<Range>) {
+/// counts as the writer's own.  `planes` is 2 where values carry a mask.
+pub(crate) fn stmt_ranges(
+    s: &sir::Statement,
+    planes: usize,
+    reads: &mut Vec<Range>,
+    writes: &mut Vec<Range>,
+) {
     match s {
-        ProtoStatement::Assign(a) => {
-            expr_reads(&a.expr, reads);
+        sir::Statement::Assign(a) => {
+            expr_reads(&a.expr, planes, reads);
             if let Some(d) = &a.dynamic_select {
-                expr_reads(&d.index_expr, reads);
+                expr_reads(&d.index_expr, planes, reads);
             }
-            let nb = native_bytes(a.dst_width);
+            let nb = native_bytes(a.dst_width) * planes;
             writes.extend(range_of(a.dst, nb));
             if a.dst.is_ff() && a.dst_ff_current_offset >= 0 {
                 writes.push((
@@ -255,13 +285,13 @@ pub(crate) fn stmt_ranges(s: &ProtoStatement, reads: &mut Vec<Range>, writes: &m
                 ));
             }
         }
-        ProtoStatement::AssignDynamic(a) => {
-            expr_reads(&a.expr, reads);
-            expr_reads(&a.dst_index_expr, reads);
+        sir::Statement::AssignDynamic(a) => {
+            expr_reads(&a.expr, planes, reads);
+            expr_reads(&a.dst_index_expr, planes, reads);
             if let Some(d) = &a.dynamic_select {
-                expr_reads(&d.index_expr, reads);
+                expr_reads(&d.index_expr, planes, reads);
             }
-            let nb = native_bytes(a.dst_width);
+            let nb = native_bytes(a.dst_width) * planes;
             let span = a.dst_stride.unsigned_abs() * a.dst_num_elements.saturating_sub(1) + nb;
             writes.extend(range_of(a.dst_base, span));
             if a.dst_base.is_ff() && a.dst_ff_current_base_offset >= 0 {
@@ -269,57 +299,50 @@ pub(crate) fn stmt_ranges(s: &ProtoStatement, reads: &mut Vec<Range>, writes: &m
                 writes.push((true, b, b + span));
             }
         }
-        ProtoStatement::If(x) => {
+        sir::Statement::If(x) => {
             if let Some(c) = &x.cond {
-                expr_reads(c, reads);
+                expr_reads(c, planes, reads);
             }
             for t in x.true_side.iter().chain(x.false_side.iter()) {
-                stmt_ranges(t, reads, writes);
+                stmt_ranges(t, planes, reads, writes);
             }
         }
-        ProtoStatement::Case(x) => {
+        sir::Statement::Case(x) => {
             for arm in &x.arms {
-                expr_reads(&arm.cond, reads);
+                expr_reads(&arm.cond, planes, reads);
                 for t in &arm.body {
-                    stmt_ranges(t, reads, writes);
+                    stmt_ranges(t, planes, reads, writes);
                 }
             }
             for t in &x.default {
-                stmt_ranges(t, reads, writes);
+                stmt_ranges(t, planes, reads, writes);
             }
         }
-        ProtoStatement::For(x) => {
+        sir::Statement::For(x) => {
             for e in x.range.dynamic_bounds() {
-                expr_reads(e, reads);
+                expr_reads(e, planes, reads);
             }
-            writes.extend(range_of(x.var_offset, x.var_native_bytes));
-            reads.extend(range_of(x.var_offset, x.var_native_bytes));
+            writes.extend(range_of(x.var_offset, x.var_native_bytes * planes));
+            reads.extend(range_of(x.var_offset, x.var_native_bytes * planes));
             for t in &x.body {
-                stmt_ranges(t, reads, writes);
+                stmt_ranges(t, planes, reads, writes);
             }
         }
-        ProtoStatement::SequentialBlock(b) => {
+        sir::Statement::SequentialBlock(b) => {
             for t in b {
-                stmt_ranges(t, reads, writes);
+                stmt_ranges(t, planes, reads, writes);
             }
         }
-        ProtoStatement::CompiledBlock(cb) => match &cb.hier {
-            Some(h) => h.summary.ranges(cb, reads, writes),
-            None => {
-                for t in cb.original_stmts.iter() {
-                    stmt_ranges(t, reads, writes);
-                }
-            }
-        },
-        ProtoStatement::SystemFunctionCall(_)
-        | ProtoStatement::TbMethodCall { .. }
-        | ProtoStatement::Break => {}
-        ProtoStatement::HierAssign(_) => {
+        sir::Statement::TemplateCall(cb) => cb.hier.summary.ranges(cb, reads, writes),
+        sir::Statement::SystemFunctionCall(_)
+        | sir::Statement::TbMethodCall { .. }
+        | sir::Statement::Break => {}
+        sir::Statement::HierAssign(_) => {
             unreachable!("hierarchical assignment is resolved by resolve_hier_refs")
         }
-        ProtoStatement::HierEvents(h) => {
+        sir::Statement::HierEvents(h) => {
             for t in &h.expand() {
-                stmt_ranges(t, reads, writes);
+                stmt_ranges(t, planes, reads, writes);
             }
         }
     }
@@ -371,7 +394,7 @@ fn produces(produced: &[(u32, u32)], s: usize, e: usize) -> bool {
     inside(produced, s, e)
 }
 
-/// A byte range in the `u32` offsets the emitter's spans and gate state use.
+/// A byte range in the `u32` offsets the spans and gate state use.
 fn narrow((s, e): (usize, usize)) -> (u32, u32) {
     let e = u32::try_from(e).expect("event gate ranges lie within u32 offsets");
     (s as u32, e)
@@ -468,6 +491,7 @@ struct CombInfo {
 /// list, which dwarfs any one event's statements, so a module builds it once
 /// and plans each event over it, and tests sharing the comb share it too.
 pub struct CombContext {
+    planes: usize,
     inputs: Arc<OwnerInputs>,
     /// Sorted by the owner's tour entry number, so a subtree is one slice.
     combs: Vec<CombInfo>,
@@ -495,8 +519,9 @@ impl CombContext {
     /// comb touches.
     pub fn new(
         inputs: Arc<OwnerInputs>,
-        comb_stmts: &[ProtoStatement],
+        comb_stmts: &[sir::Statement],
         comb_touched: &HashSet<VarOffset>,
+        planes: usize,
     ) -> Self {
         // Comb statements by owning node (the LCA of the output owners, as
         // the cone plan attributes them) with their byte ranges.  A statement
@@ -507,7 +532,7 @@ impl CombContext {
         for s in comb_stmts {
             ins.clear();
             outs.clear();
-            stmt_ranges(s, &mut ins, &mut outs);
+            stmt_ranges(s, planes, &mut ins, &mut outs);
             let mut n: Option<u32> = None;
             for &(is_ff, start, _) in &outs {
                 if !is_ff && let Some((_, _, id)) = owner_span(&inputs.comb_var, start) {
@@ -536,6 +561,7 @@ impl CombContext {
         );
         let candidate = vec![false; inputs.node_parent.len()];
         CombContext {
+            planes,
             inputs,
             combs,
             comb_touched_comb,
@@ -582,12 +608,13 @@ fn subtree_reads(inside_comb: &[CombInfo], produced: &[(u32, u32)]) -> SubtreeRe
     }
 }
 
-pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec<EventGate> {
+pub fn plan(stmts: &[sir::Statement], ctx: &mut CombContext, label: &str) -> Vec<EventGate> {
     debug_assert!(
         ctx.candidate.iter().all(|&c| !c),
         "the candidate scratch is left all false"
     );
     let CombContext {
+        planes,
         inputs,
         combs,
         comb_touched_comb,
@@ -609,7 +636,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
     for s in stmts {
         ins.clear();
         outs.clear();
-        stmt_ranges(s, &mut ins, &mut outs);
+        stmt_ranges(s, *planes, &mut ins, &mut outs);
         let mut n: Option<u32> = None;
         let mut block = has_side_effects(s);
         for &(is_ff, start, _) in &outs {
@@ -653,7 +680,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
     let mut members: Vec<usize> = Vec::new();
 
     // Candidate subtrees: every node owning event statements, outer nodes
-    // first so the emitter nests the inner gates.  A node qualifies exactly
+    // first so the inner gates nest.  A node qualifies exactly
     // when it is an owner or an owner's ancestor.
     let mut nodes: Vec<u32> = Vec::new();
     for &m in node.iter().flatten() {
@@ -680,9 +707,9 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
         // Maximal runs of the subtree's statements: a statement whose skip
         // could lose an effect, or one of another subtree, ends a run and is
         // left ungated.  Runs over one node gate independently: each
-        // compares what the other writes.  A run starts and ends on the
+        // watches what the other writes.  A run starts and ends on the
         // subtree's own statements: unowned ones at either end would let the
-        // runs of two unrelated subtrees overlap, and the emitter can only
+        // runs of two unrelated subtrees overlap, and the event's code can only
         // nest gates.
         let (entry_lo, entry_hi) = (tour.entry(n), tour.exit(n));
         let first = owned_by_entry.partition_point(|&(t, _)| t < entry_lo);
@@ -765,9 +792,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
             .entry(n)
             .or_insert_with(|| subtree_reads(inside_comb, produced));
         for (lo, hi, total_mass, written_ff, written_comb) in gated {
-            // A direct comb write of the gated statements is shadowed and
-            // compared after each run, so an idle gate holds it; an FF they
-            // write is at its committed value while the gate is idle.
+            // What the gated statements write is watched apart from these.
             let boundary = sub
                 .comb_unless_written
                 .iter()
@@ -851,7 +876,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
                 }
             }
             // Direct comb writes the comb reads, or the gated statements read
-            // back on a later fire: shadowed, not logged.
+            // back on a later fire.
             let own_reads: Spans = merge(
                 reads[lo..hi]
                     .iter()
@@ -868,13 +893,23 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
             let gate = EventGate {
                 lo,
                 hi,
-                state_off: 0,
+                id: 0,
                 compare,
                 out_comb,
+                fed: {
+                    let own = reads[lo..hi].iter().flatten().filter(|r| r.0);
+                    let read = own
+                        .map(|r| narrow((r.1, r.2)))
+                        .chain(sub.ff_unless_written.iter().copied());
+                    let mut read = merge(read.collect());
+                    read.retain(|&(s, e)| overlaps(&written_ff, s as usize, e as usize));
+                    read
+                },
+                out_ff: written_ff.iter().map(|&r| narrow(r)).collect(),
                 cone: path.clone(),
             };
-            // Worth it when a check costs no more than half of what a skip
-            // saves: a gate skipping less than that turns itself off.
+            // Worth it when what it reads costs no more than half of what a
+            // skip saves.
             let cost = gate.cost();
             if cost > total_mass * STMT_NS / 2 {
                 counts[1] += 1;
@@ -913,7 +948,7 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
             gates.push(gate);
         }
     }
-    // Outer ranges first; the emitter nests inner ones inside them.
+    // Outer ranges first, the inner ones inside them.
     gates.sort_by_key(|g| (g.lo, std::cmp::Reverse(g.hi)));
     if diag_on {
         eprintln!(
@@ -930,314 +965,10 @@ pub fn plan(stmts: &[ProtoStatement], ctx: &mut CombContext, label: &str) -> Vec
     gates
 }
 
-/// Consecutive dirty checks after which an event gate stops checking.
-pub(crate) const EVENT_GATE_AUTO_OFF_STREAK: u32 = 64;
-/// Fires an auto-offed gate stays off before it checks again; doubled on
-/// each further turn-off up to the cap, reset by a skip.
-pub(crate) const EVENT_GATE_REARM_FIRES: u32 = 1024;
-pub(crate) const EVENT_GATE_REARM_CAP: u32 = 1 << 16;
-
-/// A planned gate with the range of chunk blocks its statements went into.
-#[derive(Debug)]
-pub struct ChunkedGate {
-    pub gate: EventGate,
-    pub blocks: (usize, usize),
-}
-
-/// A gate over the per-statement event path: `[lo, hi)` of the event's
-/// runtime statements, kept by the rules of the AOT-C emitter's gate on the
-/// same state bytes, so the two paths can take turns on one gate.
-#[derive(Debug)]
-pub struct RtEventGate {
-    pub lo: usize,
-    pub hi: usize,
-    state_off: usize,
-    /// `compare_spans()` of the planned gate, in shadow order.
-    spans: Vec<Span>,
-    out_comb: Vec<(u32, u32)>,
-    /// Where the direct comb writes' shadows start, after the spans'.
-    out_comb_off: usize,
-    cone: String,
-    /// The gates nested in this one, in range order.
-    pub children: Vec<usize>,
-}
-
-/// One event's gates; `roots` are the ones nested in no other.
-#[derive(Debug)]
-pub struct RtEventGates {
-    pub gates: Vec<RtEventGate>,
-    pub roots: Vec<usize>,
-}
-
-/// What a fire does with a gate's range.
-pub enum GateEntry {
-    /// Turned off: the range runs unjudged.
-    Plain,
-    /// Idle since the last fire and every read held.
-    Skip,
-    /// The range runs and is judged from the log counts at entry; `matched`
-    /// when every read held since the last fire.
-    Run { n0: u32, w0: u32, matched: bool },
-}
-
-impl RtEventGates {
-    /// Check mode: the cone of a gate flagged by `check_skip` or its C
-    /// counterpart.
-    ///
-    /// # Safety
-    /// `comb` must be valid for every gate's state.
-    pub unsafe fn wrong_skip(&self, comb: *const u8) -> Option<&str> {
-        self.gates
-            .iter()
-            .find(|g| unsafe { *comb.add(g.state_off + GATE_WRONG_SKIP) } != 0)
-            .map(|g| g.cone.as_str())
-    }
-
-    /// Partial overlaps never reach here (the planner drops them), so the
-    /// ranges nest.
-    pub fn new<'a>(gates: impl Iterator<Item = (&'a EventGate, (usize, usize))>) -> Self {
-        let mut items: Vec<(&EventGate, (usize, usize))> =
-            gates.filter(|(_, (lo, hi))| lo < hi).collect();
-        // Outer gates first: by start, the longer range ahead on a tie.
-        items.sort_by_key(|&(_, (lo, hi))| (lo, std::cmp::Reverse(hi)));
-        let mut out: Vec<RtEventGate> = Vec::with_capacity(items.len());
-        let mut roots = Vec::new();
-        let mut open: Vec<usize> = Vec::new();
-        for (g, (lo, hi)) in items {
-            while open.last().is_some_and(|&p| lo >= out[p].hi) {
-                open.pop();
-            }
-            let idx = out.len();
-            match open.last() {
-                Some(&p) => out[p].children.push(idx),
-                None => roots.push(idx),
-            }
-            let spans = g.compare_spans();
-            out.push(RtEventGate {
-                lo,
-                hi,
-                state_off: g.state_off as usize,
-                out_comb_off: spans.iter().map(|&(_, a, b)| (b - a) as usize).sum(),
-                spans,
-                out_comb: g.out_comb.clone(),
-                cone: g.cone.clone(),
-                children: Vec::new(),
-            });
-            open.push(idx);
-        }
-        Self { gates: out, roots }
-    }
-}
-
-unsafe fn read_u32(p: *const u8) -> u32 {
-    unsafe { p.cast::<u32>().read_unaligned() }
-}
-
-unsafe fn write_u32(p: *mut u8, v: u32) {
-    unsafe { p.cast::<u32>().write_unaligned(v) }
-}
-
-/// A span is usually one variable's 1-8 bytes, which a typed load settles
-/// without the libcall a slice compare would take.
-///
-/// # Safety
-/// Both pointers must be valid for `len` bytes.
-unsafe fn bytes_eq(a: *const u8, b: *const u8, len: usize) -> bool {
-    unsafe {
-        match len {
-            1 => *a == *b,
-            2 => a.cast::<u16>().read_unaligned() == b.cast::<u16>().read_unaligned(),
-            4 => a.cast::<u32>().read_unaligned() == b.cast::<u32>().read_unaligned(),
-            8 => a.cast::<u64>().read_unaligned() == b.cast::<u64>().read_unaligned(),
-            _ => std::slice::from_raw_parts(a, len) == std::slice::from_raw_parts(b, len),
-        }
-    }
-}
-
-/// Did every entry pushed since counts `n0` / `w0` repeat the value it
-/// would commit?
-///
-/// # Safety
-/// `ff` must be valid for every entry's bytes.
-pub unsafe fn log_unchanged(ff: *const u8, log: &WriteLogBuffer, n0: u32, w0: u32) -> bool {
-    let narrow = &log.narrow_entries_slice()[n0 as usize..log.narrow_count as usize];
-    for e in narrow {
-        let cur = unsafe { ff.add(e.offset as usize) };
-        let held = unsafe {
-            match e.width_class {
-                1 => *cur == e.payload as u8,
-                2 => cur.cast::<u16>().read_unaligned() == e.payload as u16,
-                4 => cur.cast::<u32>().read_unaligned() == e.payload as u32,
-                _ => cur.cast::<u64>().read_unaligned() == e.payload,
-            }
-        };
-        if !held {
-            return false;
-        }
-    }
-    let wide = &log.wide_entries_slice()[w0 as usize..log.wide_count as usize];
-    for e in wide {
-        let n = e.native_bytes as usize;
-        let cur = unsafe { std::slice::from_raw_parts(ff.add(e.offset as usize), n) };
-        if cur != &e.payload[..n] {
-            return false;
-        }
-    }
-    true
-}
-
-impl RtEventGate {
-    /// The gate's state bytes and, after the header, its shadows.
-    ///
-    /// # Safety
-    /// `comb` must be valid for the gate's state.
-    unsafe fn state(&self, comb: *mut u8) -> (*mut u8, *mut u8) {
-        let eg = unsafe { comb.add(self.state_off) };
-        (eg, unsafe { eg.add(GATE_STATE_HEADER_BYTES) })
-    }
-
-    /// A dirty streak turns the gate off, for twice as long each time.
-    ///
-    /// # Safety
-    /// `ff` and `comb` must be valid for the gate's spans and state.
-    pub unsafe fn enter(&self, ff: *const u8, comb: *mut u8, log: &WriteLogBuffer) -> GateEntry {
-        let (eg, shadow) = unsafe { self.state(comb) };
-        let mut matched = true;
-        unsafe {
-            if *eg.add(GATE_OFF) != 0 {
-                let mut n = read_u32(eg.add(GATE_COUNT)) + 1;
-                if n >= read_u32(eg.add(GATE_PERIOD)) {
-                    *eg.add(GATE_OFF) = 0;
-                    *eg.add(GATE_IDLE) = 0;
-                    *eg.add(GATE_HELD) = 0;
-                    n = 0;
-                }
-                write_u32(eg.add(GATE_COUNT), n);
-                return GateEntry::Plain;
-            }
-            let held = *eg.add(GATE_HELD) != 0;
-            let mut sh = shadow;
-            for &(is_ff, a, b) in &self.spans {
-                let len = (b - a) as usize;
-                let src = if is_ff {
-                    ff.add(a as usize)
-                } else {
-                    comb.add(a as usize)
-                };
-                // A mismatching span refreshes its shadow on the spot: the
-                // run that follows leaves the compared values as they are.
-                if !held || !bytes_eq(sh, src, len) {
-                    std::ptr::copy_nonoverlapping(src, sh, len);
-                    matched = false;
-                }
-                sh = sh.add(len);
-            }
-            *eg.add(GATE_HELD) = 1;
-            if matched && *eg.add(GATE_IDLE) != 0 {
-                write_u32(eg.add(GATE_COUNT), 0);
-                write_u32(eg.add(GATE_PERIOD), 0);
-                return GateEntry::Skip;
-            }
-            let mut streak = read_u32(eg.add(GATE_COUNT)) + 1;
-            if streak >= EVENT_GATE_AUTO_OFF_STREAK {
-                let off = read_u32(eg.add(GATE_PERIOD));
-                let off = if off == 0 {
-                    EVENT_GATE_REARM_FIRES
-                } else {
-                    (off * 2).min(EVENT_GATE_REARM_CAP)
-                };
-                write_u32(eg.add(GATE_PERIOD), off);
-                *eg.add(GATE_OFF) = 1;
-                streak = 0;
-            }
-            write_u32(eg.add(GATE_COUNT), streak);
-            self.snapshot_out_comb(comb);
-        }
-        GateEntry::Run {
-            n0: log.narrow_count,
-            w0: log.wide_count,
-            matched,
-        }
-    }
-
-    /// After a `Run`; see `GATE_IDLE`.
-    ///
-    /// # Safety
-    /// As `enter`, and `ff` valid for the log's entries.
-    pub unsafe fn exit(
-        &self,
-        ff: *const u8,
-        comb: *mut u8,
-        log: &WriteLogBuffer,
-        n0: u32,
-        w0: u32,
-        matched: bool,
-    ) {
-        let (eg, _) = unsafe { self.state(comb) };
-        let idle = matched && unsafe { log_unchanged(ff, log, n0, w0) && self.out_comb_held(comb) };
-        unsafe { *eg.add(GATE_IDLE) = u8::from(idle) };
-    }
-
-    /// Check mode: a `Skip` ran its range anyway from the log counts `n0` /
-    /// `w0`; flag the gate when the run wrote something.
-    ///
-    /// # Safety
-    /// As `exit`.
-    pub unsafe fn check_skip(
-        &self,
-        ff: *const u8,
-        comb: *mut u8,
-        log: &WriteLogBuffer,
-        n0: u32,
-        w0: u32,
-    ) {
-        let wrote = unsafe { !(log_unchanged(ff, log, n0, w0) && self.out_comb_held(comb)) };
-        if wrote {
-            let (eg, _) = unsafe { self.state(comb) };
-            unsafe { *eg.add(GATE_WRONG_SKIP) = 1 };
-        }
-    }
-
-    /// The shadow of the direct comb writes, after the spans' shadows.
-    unsafe fn out_comb_shadow(&self, comb: *mut u8) -> *mut u8 {
-        let (_, shadow) = unsafe { self.state(comb) };
-        unsafe { shadow.add(self.out_comb_off) }
-    }
-
-    /// Shadow the direct comb writes before a run.
-    ///
-    /// # Safety
-    /// `comb` must be valid for the gate's state and `out_comb`.
-    pub unsafe fn snapshot_out_comb(&self, comb: *mut u8) {
-        let mut sh = unsafe { self.out_comb_shadow(comb) };
-        for &(a, b) in &self.out_comb {
-            let len = (b - a) as usize;
-            unsafe {
-                std::ptr::copy_nonoverlapping(comb.add(a as usize), sh, len);
-                sh = sh.add(len);
-            }
-        }
-    }
-
-    unsafe fn out_comb_held(&self, comb: *mut u8) -> bool {
-        let mut sh = unsafe { self.out_comb_shadow(comb) };
-        for &(a, b) in &self.out_comb {
-            let len = (b - a) as usize;
-            unsafe {
-                if !bytes_eq(sh, comb.add(a as usize), len) {
-                    return false;
-                }
-                sh = sh.add(len);
-            }
-        }
-        true
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ir::opt::owners::FfOwner;
-    use crate::ir::{ExpressionContext, ProtoAssignStatement};
     use veryl_analyzer::value::{Value, ValueU64};
     use veryl_parser::token_range::TokenRange;
 
@@ -1285,7 +1016,7 @@ mod tests {
     }
 
     /// Densely packed small ranges join cheapest into one span far past the
-    /// cap; the emitter would then drop the gate.
+    /// cap.
     #[test]
     fn joined_compare_spans_stay_within_the_watch_cap() {
         let compare: Vec<(bool, u32, u32)> =
@@ -1293,7 +1024,9 @@ mod tests {
         let gate = EventGate {
             lo: 0,
             hi: 1,
-            state_off: 0,
+            id: 0,
+            out_ff: Vec::new(),
+            fed: Vec::new(),
             compare,
             out_comb: Vec::new(),
             cone: String::new(),
@@ -1306,14 +1039,14 @@ mod tests {
     }
 
     /// A block of `n` constant writes to the 4-byte FF at `off`.
-    fn ff_block(off: isize, n: usize) -> ProtoStatement {
-        let assign = ProtoAssignStatement {
+    fn ff_block(off: isize, n: usize) -> sir::Statement {
+        let assign = sir::AssignStatement {
             dst: VarOffset::Ff(off),
             dst_width: 32,
             select: None,
             dynamic_select: None,
             rhs_select: None,
-            expr: ProtoExpression::Value {
+            expr: sir::Expression::Value {
                 value: Value::U64(ValueU64 {
                     payload: 1,
                     mask_xz: 0,
@@ -1321,7 +1054,7 @@ mod tests {
                     signed: false,
                 }),
                 width: 32,
-                expr_context: ExpressionContext {
+                expr_context: sir::ExpressionContext {
                     width: 32,
                     signed: false,
                 },
@@ -1330,18 +1063,18 @@ mod tests {
             comb_direct: false,
             token: TokenRange::default(),
         };
-        ProtoStatement::SequentialBlock(vec![ProtoStatement::Assign(assign); n])
+        sir::Statement::SequentialBlock(vec![sir::Statement::Assign(assign); n])
     }
 
     /// A constant write to the 4-byte comb variable at `off`.
-    fn comb_write(off: isize) -> ProtoStatement {
-        let assign = ProtoAssignStatement {
+    fn comb_write(off: isize) -> sir::Statement {
+        let assign = sir::AssignStatement {
             dst: VarOffset::Comb(off),
             dst_width: 32,
             select: None,
             dynamic_select: None,
             rhs_select: None,
-            expr: ProtoExpression::Value {
+            expr: sir::Expression::Value {
                 value: Value::U64(ValueU64 {
                     payload: 1,
                     mask_xz: 0,
@@ -1349,7 +1082,7 @@ mod tests {
                     signed: false,
                 }),
                 width: 32,
-                expr_context: ExpressionContext {
+                expr_context: sir::ExpressionContext {
                     width: 32,
                     signed: false,
                 },
@@ -1358,7 +1091,7 @@ mod tests {
             comb_direct: false,
             token: TokenRange::default(),
         };
-        ProtoStatement::Assign(assign)
+        sir::Statement::Assign(assign)
     }
 
     /// The whole point of the tour: slicing `combs` by `[entry, exit)` has to
@@ -1367,6 +1100,7 @@ mod tests {
     fn a_subtree_slice_names_what_an_ancestor_test_names() {
         // top { a { p, q }, b }, one comb variable per node.
         let inputs = OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 1, 1, 0],
             node_path: ["top", "top.a", "top.a.p", "top.a.q", "top.b"]
                 .iter()
@@ -1376,13 +1110,13 @@ mod tests {
             ff_owner: FfOwner::default(),
             comb_var: vec![(0, 8, 0), (8, 16, 1), (16, 24, 2), (24, 32, 3), (32, 40, 4)],
             ff_node: Vec::new(),
-            event_written_comb: vec![],
             ff_next_alias: Vec::new(),
+            last: Default::default(),
             tour: Default::default(),
         };
         // Deliberately not in tour order, so a missing sort shows up.
-        let stmts: Vec<ProtoStatement> = [32, 16, 0, 24, 8].map(comb_write).into_iter().collect();
-        let ctx = CombContext::new(Arc::new(inputs.clone()), &stmts, &HashSet::default());
+        let stmts: Vec<sir::Statement> = [32, 16, 0, 24, 8].map(comb_write).into_iter().collect();
+        let ctx = CombContext::new(Arc::new(inputs.clone()), &stmts, &HashSet::default(), 1);
         assert_eq!(ctx.combs.len(), 5, "every statement has an owner");
         let tour = inputs.tour();
         for n in 0..inputs.node_parent.len() as u32 {
@@ -1418,8 +1152,9 @@ mod tests {
     fn a_run_never_ends_on_an_unowned_statement() {
         // root 0 { 1, 2 }.  An event-scoped scratch write between the two
         // siblings' blocks belongs to neither run: taking it would make the
-        // runs overlap, and the emitter can only nest gates.
+        // runs overlap, and the event's code can only nest gates.
         let inputs = OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 0],
             node_path: ["top", "top.a", "top.b"]
                 .iter()
@@ -1429,19 +1164,19 @@ mod tests {
             ff_owner: FfOwner::default(),
             comb_var: Vec::new(),
             ff_node: vec![(0, 4, 1), (4, 8, 2)],
-            event_written_comb: vec![],
             ff_next_alias: Vec::new(),
+            last: Default::default(),
             tour: Default::default(),
         };
         let mut scratch = ff_block(0, 1);
-        if let ProtoStatement::SequentialBlock(b) = &mut scratch
-            && let ProtoStatement::Assign(a) = &mut b[0]
+        if let sir::Statement::SequentialBlock(b) = &mut scratch
+            && let sir::Statement::Assign(a) = &mut b[0]
         {
             a.dst = VarOffset::Comb(0x100);
             a.dst_ff_current_offset = -1;
         }
         let stmts = [ff_block(0, MIN_MASS), scratch, ff_block(4, MIN_MASS)];
-        let mut ctx = CombContext::new(Arc::new(inputs), &[], &HashSet::default());
+        let mut ctx = CombContext::new(Arc::new(inputs), &[], &HashSet::default(), 1);
         let gates = plan(&stmts, &mut ctx, "t");
         let mut ranges: Vec<(usize, usize, &str)> = gates
             .iter()
@@ -1455,12 +1190,12 @@ mod tests {
     }
 
     /// `dst = srcs[0] + srcs[1] + ...` over 4-byte variables.
-    fn sum(dst: VarOffset, srcs: &[VarOffset]) -> ProtoStatement {
-        let ctx = ExpressionContext {
+    fn sum(dst: VarOffset, srcs: &[VarOffset]) -> sir::Statement {
+        let ctx = sir::ExpressionContext {
             width: 32,
             signed: false,
         };
-        let var = |o: VarOffset| ProtoExpression::Variable {
+        let var = |o: VarOffset| sir::Expression::Variable {
             var_offset: o,
             select: None,
             dynamic_select: None,
@@ -1470,7 +1205,7 @@ mod tests {
         };
         let mut expr = var(srcs[0]);
         for &o in &srcs[1..] {
-            expr = ProtoExpression::Binary {
+            expr = sir::Expression::Binary {
                 x: Box::new(expr),
                 op: crate::ir::Op::Add,
                 y: Box::new(var(o)),
@@ -1478,13 +1213,13 @@ mod tests {
                 expr_context: ctx,
             };
         }
-        let ProtoStatement::Assign(mut a) = comb_write(0) else {
+        let sir::Statement::Assign(mut a) = comb_write(0) else {
             unreachable!()
         };
         a.dst = dst;
         a.dst_ff_current_offset = if dst.is_ff() { dst.raw() } else { -1 };
         a.expr = expr;
-        ProtoStatement::Assign(a)
+        sir::Statement::Assign(a)
     }
 
     fn bytes(o: VarOffset) -> impl Iterator<Item = VarOffset> {
@@ -1497,6 +1232,7 @@ mod tests {
     fn two_leaf_inputs() -> OwnerInputs {
         // top { a, b }: `a` owns comb 0x100.. and FF 0..0x40, `b` FF 0x40..0x80.
         OwnerInputs {
+            use_4state: false,
             node_parent: vec![u32::MAX, 0, 0],
             node_path: ["top", "top.a", "top.b"]
                 .iter()
@@ -1506,15 +1242,15 @@ mod tests {
             ff_owner: FfOwner::default(),
             comb_var: vec![(0x100, 0x140, 1)],
             ff_node: vec![(0, 0x40, 1), (0x40, 0x80, 2)],
-            event_written_comb: vec![],
             ff_next_alias: Vec::new(),
+            last: Default::default(),
             tour: Default::default(),
         }
     }
 
     /// `a`'s comb reads, one of each kind a gate treats differently, and an
     /// event whose run writes some of them.
-    fn a_comb_and_event() -> (Vec<ProtoStatement>, Vec<ProtoStatement>) {
+    fn a_comb_and_event() -> (Vec<sir::Statement>, Vec<sir::Statement>) {
         use VarOffset::{Comb, Ff};
         let comb = vec![
             // 0x200 and 0x300 boundary reads, FF 0x10 unwritten.
@@ -1532,14 +1268,14 @@ mod tests {
         (comb, event)
     }
 
-    fn a_context(inputs: &OwnerInputs, comb: &[ProtoStatement]) -> CombContext {
+    fn a_context(inputs: &OwnerInputs, comb: &[sir::Statement]) -> CombContext {
         use VarOffset::Comb;
         let touched: HashSet<VarOffset> = [Comb(0x100), Comb(0x104), Comb(0x108), Comb(0x400)]
             .into_iter()
             .chain([Comb(0x500)])
             .flat_map(bytes)
             .collect();
-        CombContext::new(Arc::new(inputs.clone()), comb, &touched)
+        CombContext::new(Arc::new(inputs.clone()), comb, &touched, 1)
     }
 
     type GateKey = (usize, usize, Vec<(bool, u32, u32)>, Vec<(u32, u32)>, String);
@@ -1593,7 +1329,7 @@ mod tests {
         // would drop them.
         let b = vec![ff_block(0x40, MIN_MASS), ff_block(0, MIN_MASS)];
         let fresh =
-            |event: &[ProtoStatement]| key(&plan(event, &mut a_context(&inputs, &comb), "t"));
+            |event: &[sir::Statement]| key(&plan(event, &mut a_context(&inputs, &comb), "t"));
         let (want_a, want_b) = (fresh(&a), fresh(&b));
         assert!(
             want_b
